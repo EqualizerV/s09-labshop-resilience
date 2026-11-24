@@ -1,0 +1,5 @@
+.git
+.github
+*.md
+chaos.sh
+chaos-results
