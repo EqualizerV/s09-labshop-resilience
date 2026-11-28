@@ -1,0 +1,95 @@
+# LabShop under failure.
+#   shop ──(through Toxiproxy)──> payfast        card payments over HTTP
+#   shop ──OrderPaid──> RabbitMQ ──> kitchen     events
+name: labshop-resilience
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: labshop
+      POSTGRES_PASSWORD: labshop
+      POSTGRES_DB: shop
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "labshop", "-d", "shop"]
+      interval: 2s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    ports:
+      - "15673:15672"          # management UI: http://localhost:15673  (guest / guest)
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      start_period: 10s
+      retries: 30
+
+  payfast:                     # the card payment provider. Do not change it.
+    build: .
+    image: labshop-resilience:dev
+    command: ["/app/payfast"]
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "/app/payfast", "-healthcheck"]
+      interval: 2s
+      retries: 30
+
+  toxiproxy:                   # sits between shop and payfast, chaos.sh adds faults here
+    image: ghcr.io/shopify/toxiproxy:2.13.0   # same layers as the pre-lab pull (latest)
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./chaos/toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "8474:8474"            # Toxiproxy admin API
+    depends_on:
+      payfast:
+        condition: service_healthy
+
+  shop:
+    build: .
+    image: labshop-resilience:dev
+    command: ["/app/shop"]
+    environment:
+      PORT: "8081"
+      DB_URL: postgres://labshop:labshop@db:5432/shop
+      PAYFAST_URL: http://toxiproxy:19090    # PayFast, through Toxiproxy
+      PAYFAST_TIMEOUT_MS: "800"
+      AMQP_URL: amqp://guest:guest@rabbitmq:5672/
+    ports:
+      - "9081:8081"
+    depends_on:
+      db:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
+      rabbitmq:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/app/shop", "-healthcheck"]
+      interval: 2s
+      retries: 30
+
+  kitchen:
+    build: .
+    image: labshop-resilience:dev
+    command: ["/app/kitchen"]
+    environment:
+      PORT: "8082"
+      DB_URL: postgres://labshop:labshop@db:5432/kitchen
+      AMQP_URL: amqp://guest:guest@rabbitmq:5672/
+    ports:
+      - "9082:8082"
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/kitchen", "-healthcheck"]
+      interval: 2s
+      retries: 30
