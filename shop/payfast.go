@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -34,7 +35,15 @@ type PayFast struct {
 }
 
 func NewPayFast(base string) *PayFast {
-	return &PayFast{base: base, client: &http.Client{}}
+	ms, err := strconv.Atoi(env("PAYFAST_TIMEOUT_MS", "800"))
+	if err != nil || ms <= 0 {
+		log.Printf("payfast: PAYFAST_TIMEOUT_MS is not a positive number, using 800ms")
+		ms = 800
+	}
+	return &PayFast{
+		base:   base,
+		client: &http.Client{Timeout: time.Duration(ms) * time.Millisecond},
+	}
 }
 
 // Charge charges the card for one order.
@@ -42,30 +51,85 @@ func NewPayFast(base string) *PayFast {
 func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
 
+	// One key for this order, reused by every attempt: a retry is the same
+	// logical charge, so PayFast replays the first answer instead of charging
+	// the card again.
+	key := newID()
+
 	result := Unavailable
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		key := newID() // PayFast requires an Idempotency-Key
 		code, err := p.post(ctx, key, body)
-		switch {
-		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
-			return Charged
-		case err == nil && code == http.StatusPaymentRequired:
-			result = Declined
-		case err != nil:
-			result = Unknown
-		default:
-			result = Unavailable
-		}
+		var retry bool
+		result, retry = classify(code, err)
 
-		if attempt == maxAttempts {
+		if !retry || attempt == maxAttempts {
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			break
 		}
-		wait := time.Second
+		wait := backoffDelay(attempt)
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
-		time.Sleep(wait)
+		if !sleep(ctx, wait) {
+			break
+		}
 	}
 	return result
+}
+
+// classify says what one attempt taught us, and whether another try can help.
+// A declined card (402) or a malformed request is an answer; a 5xx and a
+// Timeout are accidents that retrying may fix.
+func classify(code int, err error) (ChargeResult, bool) {
+	switch {
+	case err == nil && (code == http.StatusCreated || code == http.StatusOK):
+		return Charged, false
+	case err == nil && code == http.StatusPaymentRequired:
+		return Declined, false
+	case err != nil && refused(err):
+		return Unavailable, true // the connection was never made: nothing was sent
+	case err != nil:
+		return Unknown, true // the request may have reached PayFast
+	case retryableStatus(code):
+		return Unavailable, true // PayFast answered, and charged nothing
+	default:
+		return Unavailable, false // a real answer; asking again would only repeat it
+	}
+}
+
+// retryableStatus is the set of answers where nothing was charged and a
+// later attempt has a chance: too many requests, or a gateway that is down.
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,  // 429
+		http.StatusBadGateway,        // 502
+		http.StatusServiceUnavailable, // 503
+		http.StatusGatewayTimeout:    // 504
+		return true
+	}
+	return false
+}
+
+// backoffDelay is exponential backoff with full jitter:
+// random(0, min(1s, 200ms * 2^(attempt-1))).
+// The randomness matters: without it every client retries at the same instant
+// and the recovering server gets a second stampede.
+func backoffDelay(attempt int) time.Duration {
+	maxMS := int64(200) << (attempt - 1)
+	if maxMS > 1000 {
+		maxMS = 1000
+	}
+	return time.Duration(mathrand.Int64N(maxMS+1)) * time.Millisecond
+}
+
+// sleep waits, unless the caller gives up first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // Find tells whether PayFast holds a successful charge for this order.
